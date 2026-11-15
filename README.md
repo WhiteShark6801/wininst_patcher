@@ -201,13 +201,13 @@ This exists because a run that failed before Step 10 never copied the base media
 
 ### When to use it
 
-- A run failed during Step 8 (CAB rebuild) or the post-step fixups
+- A run failed after Step 8 (Compressing the binaries) or the post-step fixups
 - You cancelled a run partway through and want the finishing stages applied
 - You have manually corrected files in an existing output tree and want the fixups re-applied
 
 ### What it does *not* do
 
-It cannot recover a run that failed during Steps 3–7, because it has no way to rebuild the patched binaries. If extraction or resource replacement never completed, use a full run.
+It cannot recover a run that failed during Steps 3–9, because it has no way to rebuild the patched binaries. If extraction or resource replacement never completed, use a full run.
 
 ---
 
@@ -494,7 +494,7 @@ This almost always means the wrong binary variant was selected, not that the pat
 - With `-p`: **`not a directory`** means the output folder must already exist in this mode, and **`[FATAL] Output folder is not writable`** means it exists but cannot be written to.
 
 ### A Run Failed and I Don't Want to Start Over
-Use `-p` / `--postbuild-only` to re-apply the finishing stages to the existing output folder. See [Post-Build-Only Recovery Mode](#post-build-only-recovery-mode). Note that it can only finish a run that failed at Step 8 or later — if Steps 3–7 never completed, a full run is required.
+Use `-p` / `--postbuild-only` to re-apply the finishing stages to the existing output folder. See [Post-Build-Only Recovery Mode](#post-build-only-recovery-mode). Note that it can only finish a run that failed at Step 8 or later — if Steps 3–9 never completed, a full run is required.
 
 ### Language Not Applied
 - Verify language detection worked (check logfile for detected LANGID)
