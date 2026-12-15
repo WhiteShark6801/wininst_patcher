@@ -2,7 +2,7 @@
 
 Integrate multilingual resources into Windows NT 5.x (Windows 2000, XP, Server 2003) installation media.
 
-**wininst_patcher** is a tool for cross-stamping Windows installation discs with resources from a donor language pack. It extracts binaries from two ISO images (base and resource donor), patches PE files with localized strings, dialogs, and resources, re-stamps checksums to pass signature validation, and outputs a patched media tree ready for repackaging into a bootable ISO.
+**wininst_patcher** is a tool for cross-stamping Windows installation discs with resources from a donor language pack. It accepts either a full donor ISO or a folder of `.mui` / `.mu_` files alongside `.dll`, `.sys`, `.exe`, `.cpl`, and `.ocx` donor binaries; it patches Base ISO PE files with localized strings, dialogs, and resources, re-stamps checksums, and outputs a patched media tree ready for repackaging into a bootable ISO.
 
 ---
 
@@ -11,6 +11,7 @@ Integrate multilingual resources into Windows NT 5.x (Windows 2000, XP, Server 2
 - **Multi-architecture support**: x86 (I386), x64 (AMD64), IA64 (Itanium), DEC Alpha (ALPHA), and Alpha AXP 64-bit (AXP64)
 - **Language resource extraction**: Automatically extracts .RES/.MUI resources from PE files
 - **PE resource patching**: Merges donor language resources into base ISO binaries
+- **MUI-only donor mode**: Stages `.mui` / `.mu_` files and adjacent `.dll`, `.sys`, `.exe`, `.cpl`, and `.ocx` binaries, normalizes MUI filenames, and applies their resources to a full Base ISO
 - **PE checksum re-stamping**: Recalculates and updates PE headers to pass signature checks
 - **Recommended hex patching**: Hand-coded `setupapi.dll` / `syssetup.dll` patches apply the remaining setup-side changes. Not mandatory — every output also gets a generated `WINNT.SIF` with `DriverSigningPolicy=Ignore` / `NonDriverSigningPolicy=Ignore`, so driver-signing warnings do not appear during GUI-mode setup even without the hex edits
 - **Automatic layout detection**: Detects Windows 2000, XP, and Server 2003 variants
@@ -21,6 +22,7 @@ Integrate multilingual resources into Windows NT 5.x (Windows 2000, XP, Server 2
 - **ALPHA VGA font expansion**: On Alpha output, every `vgaXXX.fo_` file in the output tree is also expanded to `vgaXXX.fon`
 - **CJK donor-media merge**: For Chinese/Japanese/Korean targets, combines the donor `txtsetup.sif` `[WinntDirectories]`/`[SourceDisksFiles]` sections into the output and copies missing donor arch files (no overwrite)
 - **CJK Base + Western donor 1033 fix**: CJK Base binaries also carry a US English (`1033`) resource that would otherwise stay behind and become the default. When the Base is CJK and the donor is Western (not `1033`), the donor resources are duplicated as `lang1033` and applied in a second in-place pass before Step 7
+- **CJK Base + Western donor font cleanup**: After Cleanup, the Base language's `hivesft_<LCID>.txt` lines are removed from the output `hivesft.inf`, so CJK-only `FontSubstitutes`/`FontLink`/`GRE_Initialize` entries no longer force CJK fonts on a Western installation
 - **RTM Base + SP-integrated CJK donor fixes**: Renumbers donor media IDs in `txtsetup.sif`/`layout.inf` and keeps the donor's `ASMS` folder out of the output, so GUI-mode setup can complete on this combination
 - **OEM font/NLS `[SourceDisksFiles]` fixup**: Every output is checked for the font and `.nls` files named by its `[nls]` section; missing `[SourceDisksFiles]` entries are added automatically, for any language and architecture
 - **Post-build recovery mode** (`-p` / `--postbuild-only`): Finish an existing output folder by re-running only the finishing stages, without repeating extraction and resource replacement — useful when a run fails late and you don't want to start over
@@ -81,11 +83,13 @@ The `build.cmd` script:
 
 ### Basic Workflow
 
-1. **Prepare both ISOs** (extract to a writable directory, or mount the CD/DVD)
+1. **Prepare a full Base ISO** (extract to a writable directory, or mount the CD/DVD) and choose either a full donor ISO or a MUI-only folder
    ```
    ISO 1: E:\BaseISO       (Windows XP English)
    ISO 2: E:\DonorISO      (Windows XP French)
    ```
+
+   For MUI-only mode, select donor type `2` and point to a folder containing `.mui` and/or `.mu_` files, with any companion `.dll`, `.sys`, `.exe`, `.cpl`, or `.ocx` files in the same folder. The patcher stages these files in a temporary folder and normalizes the MUI filenames. It then offers an optional third input: a full donor ISO used for INF entries and CJK setup files. Supply it for CJK languages; without it, INF edits are skipped and a warning is shown.
 
 2. **Run the patcher**
    ```batch
@@ -95,6 +99,7 @@ The `build.cmd` script:
 3. **Answer prompts**
    ```
    Path to BASE ISO (target media root): E:\BaseISO
+   Donor type: [1] Original ISO, [2] MUI-only folder: 1
    Path to RESOURCE ISO (donor media root): E:\DonorISO
    Path to output folder: E:\Output
    
@@ -201,13 +206,13 @@ This exists because a run that failed before Step 10 never copied the base media
 
 ### When to use it
 
-- A run failed after Step 8 (Compressing the binaries) or the post-step fixups
+- A run failed during Step 8 (CAB rebuild) or the post-step fixups
 - You cancelled a run partway through and want the finishing stages applied
 - You have manually corrected files in an existing output tree and want the fixups re-applied
 
 ### What it does *not* do
 
-It cannot recover a run that failed during Steps 3–9, because it has no way to rebuild the patched binaries. If extraction or resource replacement never completed, use a full run.
+It cannot recover a run that failed during Steps 3–7, because it has no way to rebuild the patched binaries. If extraction or resource replacement never completed, use a full run.
 
 ---
 
@@ -258,7 +263,7 @@ This tree is ready for import into **nLite** or other ISO repackaging tools.
 - Expands compressed files (.dl_, .ex_, .cp_, .sy_, .oc_) to real extensions
 - Separates by type:
   - `comp_bins`: Compressed PE files (will be re-compressed later)
-  - `uncomp_bins`: Already-uncompressed binaries
+  - `uncomp_bins`: Already-uncompressed binaries (`.dll`, `.exe`, `.sys`, `.cpl`; includes `liccpa.cpl`, which ships uncompressed rather than as `liccpa.cp_`)
   - `driver_bins`: Extracted from Driver.cab (skipped in Safe mode)
   - `servicepack_bins`: Extracted from SP*.CAB (if present; skipped in Safe mode)
   - `wow_bins`: WOW64 binaries (on 64-bit media only)
@@ -339,6 +344,7 @@ This tree is ready for import into **nLite** or other ISO repackaging tools.
   - `[Unattended]` `UnattendMode=ProvideDefault`, `UnattendSwitch="No"`, `OemPreinstall="Yes"`, `FileSystem=*`, `WaitForReboot="No"`, `NoWaitAfterTextMode=0`, `NoWaitAfterGUIMode=1`, `DriverSigningPolicy=Ignore`, `NonDriverSigningPolicy=Ignore`
   - `[SetupParams]` `SkipMissingFiles="Yes"`
   - The `DriverSigningPolicy` / `NonDriverSigningPolicy` entries suppress the constant driver-signing warnings during GUI-mode setup. Applied to every architecture, including in post-build-only mode
+- **(XVII)** Post-Cleanup CJK-Base font fix: when the **Base** is CJK and the donor is **Western**, `hivesft_<baseLCID>.txt` (e.g. `hivesft_1041.txt`) is read and every matching line is removed from the output `hivesft.inf`. This strips the CJK-only `FontSubstitutes`, `FontLink`, `GRE_Initialize` and `FontMapper` entries inherited from the Base media, which otherwise make the Western installation use CJK fonts. Section headers, comments and blank lines are never removed
 - Copies Help/HTML documentation from donor ISO
 - Updates txtsetup.sif with new language metadata
 
@@ -494,7 +500,7 @@ This almost always means the wrong binary variant was selected, not that the pat
 - With `-p`: **`not a directory`** means the output folder must already exist in this mode, and **`[FATAL] Output folder is not writable`** means it exists but cannot be written to.
 
 ### A Run Failed and I Don't Want to Start Over
-Use `-p` / `--postbuild-only` to re-apply the finishing stages to the existing output folder. See [Post-Build-Only Recovery Mode](#post-build-only-recovery-mode). Note that it can only finish a run that failed at Step 8 or later — if Steps 3–9 never completed, a full run is required.
+Use `-p` / `--postbuild-only` to re-apply the finishing stages to the existing output folder. See [Post-Build-Only Recovery Mode](#post-build-only-recovery-mode). Note that it can only finish a run that failed at Step 8 or later — if Steps 3–7 never completed, a full run is required.
 
 ### Language Not Applied
 - Verify language detection worked (check logfile for detected LANGID)
