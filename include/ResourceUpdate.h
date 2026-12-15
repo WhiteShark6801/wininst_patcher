@@ -17,4 +17,5 @@ bool ReplaceResources(const std::wstring& inputFolder,
                       const std::wstring& resourceFolder,
                       const std::wstring& outputFolder,
                       bool skipEmpty,
-                      ResourceExcludeFn isExcluded = nullptr);
+                      ResourceExcludeFn isExcluded = nullptr,
+                      int* updatedFiles = nullptr);

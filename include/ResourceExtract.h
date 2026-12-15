@@ -13,4 +13,5 @@ bool ExtractResources(const std::wstring& peFile, const std::wstring& outFolder)
 
 // Walk every PE file in inputFolder (non-recursive) and extract all of them.
 bool ExtractResourcesFromFolder(const std::wstring& inputFolder,
-                                const std::wstring& outFolder);
+                                const std::wstring& outFolder,
+                                bool forceLangPlaceholder = false);
