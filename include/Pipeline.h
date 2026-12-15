@@ -5,6 +5,7 @@
 struct Paths {
     std::wstring iso1;            // first installation media root (target to be patched)
     std::wstring iso2;            // second installation media root (resource source)
+    std::wstring muiDonorTemp;    // normalized writable staging folder for MUI-only donors
     std::wstring output;          // final output dir
 
     std::wstring root;            // working root (created next to output)

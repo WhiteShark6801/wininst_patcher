@@ -15,6 +15,10 @@ const wchar_t* LangIdName(DWORD langId);
 // to "_lang<to>.bin" (case-insensitive).  Returns the count of files renamed.
 int RenameBinLangSuffix(const std::wstring& folder, DWORD from, DWORD to);
 
+// Rename resources extracted with the unknown-language placeholder (XXXX)
+// to the Base language ID.
+int RenameBinLangPlaceholder(const std::wstring& folder, DWORD to);
+
 // Copy every .bin in `srcFolder` whose filename ends with "_lang<from>.bin"
 // into `dstFolder` renamed to "_lang<to>.bin" (case-insensitive). Used to
 // build the duplicate resource set for the second replacement pass.
