@@ -218,7 +218,8 @@ bool ReplaceResources(const std::wstring& inputFolder,
                       const std::wstring& resourceFolder,
                       const std::wstring& outputFolder,
                       bool skipEmpty,
-                      ResourceExcludeFn isExcluded) {
+                      ResourceExcludeFn isExcluded,
+                      int* updatedFiles) {
     LogInfo(L"Starting resource replacement...");
     LogInfo(L"  in:  %s", inputFolder.c_str());
     LogInfo(L"  res: %s", resourceFolder.c_str());
@@ -236,6 +237,7 @@ bool ReplaceResources(const std::wstring& inputFolder,
     int processed = 0, updated = 0;
     WalkAndProcess(inputFolder, resourceFolder, outputFolder, skipEmpty,
                    isExcluded, processed, updated);
+    if (updatedFiles) *updatedFiles = updated;
 
     LogInfo(L"Resource replacement done: %d processed, %d updated.", processed, updated);
     return true;

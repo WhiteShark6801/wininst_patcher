@@ -28,7 +28,8 @@ static int  StripWPrefixInDir(const std::wstring& dir, std::vector<WRename>& log
 static void RestoreWPrefixes(const std::vector<WRename>& log);
 static bool PostStep10Fixups(const std::wstring& outRoot, const std::wstring& iso1Root,
                              const std::wstring& iso2Root, Arch arch, Arch donorArch,
-                             DWORD baseLang, DWORD newLang, bool replaceMode);
+                             DWORD baseLang, DWORD newLang, bool replaceMode,
+                             bool editInfEntries = true);
 
 // Safe-mode helpers live further down, next to the INF/text utilities they use.
 namespace {
@@ -246,7 +247,7 @@ static const std::vector<std::wstring> COMP_EXTS = {
     L".dl_", L".ex_", L".cp_", L".sy_", L".oc_"
 };
 static const std::vector<std::wstring> UNCOMP_EXTS = {
-    L".dll", L".exe", L".sys"
+    L".dll", L".exe", L".sys", L".cpl"
 };
 
 // Map a compressed filename (e.g. "explorer.ex_") to its real-extension form
@@ -379,6 +380,85 @@ static bool PopulateFromMedia(const std::wstring& mediaRoot,
         }
     }
     return true;
+}
+
+// MUI-only donors are normalized into a writable flat folder. A file such as
+// shell32.dll.mui becomes shell32.dll; compressed *.mu_ files are expanded
+// first to their corresponding *.mui name and then normalized the same way.
+static bool PrepareMuiDonorWalk(const std::wstring& src, const std::wstring& dst,
+                                int& copied, int& muiCount,
+                                std::set<std::wstring>& normalizedMuiNames) {
+    WIN32_FIND_DATAW fd = {};
+    HANDLE h = FindFirstFileW(PathJoin(src, L"*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    bool ok = true;
+    do {
+        if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+        std::wstring from = PathJoin(src, fd.cFileName);
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            if (!PrepareMuiDonorWalk(from, dst, copied, muiCount, normalizedMuiNames)) ok = false;
+            continue;
+        }
+        std::wstring lower = ToLower(fd.cFileName);
+        bool compressed = EndsWithI(lower, L".mu_");
+        bool muiFile = compressed || EndsWithI(lower, L".mui");
+        bool plainPe = EndsWithI(lower, L".dll") || EndsWithI(lower, L".sys") ||
+                       EndsWithI(lower, L".exe") || EndsWithI(lower, L".cpl") ||
+                       EndsWithI(lower, L".ocx");
+        if (!muiFile && !plainPe) continue;
+        if (plainPe) {
+            if (normalizedMuiNames.count(ToLower(fd.cFileName))) {
+                LogDebug(L"  keeping normalized MUI over same-named donor PE: %s", fd.cFileName);
+                continue;
+            }
+            std::wstring out = PathJoin(dst, fd.cFileName);
+            if (!CopyFileForce(from, out)) {
+                LogError(L"Could not stage donor PE file: %s", from.c_str());
+                ok = false;
+                continue;
+            }
+            SetFileAttributesW(out.c_str(), FILE_ATTRIBUTE_NORMAL);
+            ++copied;
+            continue;
+        }
+        ++muiCount;
+        std::wstring muiName = fd.cFileName;
+        if (compressed) muiName[muiName.size() - 1] = L'i';
+        std::wstring normalized = muiName.substr(0, muiName.size() - 4);
+        normalizedMuiNames.insert(ToLower(normalized));
+        std::wstring muiPath = PathJoin(dst, muiName);
+        if (compressed) {
+            std::wstring cmd = L"expand.exe \"" + from + L"\" \"" + muiPath + L"\"";
+            if (RunCommand(cmd) != 0 || !FileExists(muiPath)) {
+                LogWarn(L"Could not expand MUI donor file: %s", from.c_str()); ok = false; continue;
+            }
+        } else if (!CopyFileForce(from, muiPath)) {
+            LogError(L"Could not stage MUI donor file: %s", from.c_str()); ok = false; continue;
+        }
+        std::wstring out = PathJoin(dst, normalized);
+        if (FileExists(out)) DeleteFileW(out.c_str());
+        if (!MoveFileExW(muiPath.c_str(), out.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            LogError(L"Could not normalize MUI donor name: %s", muiPath.c_str()); ok = false; continue;
+        }
+        SetFileAttributesW(out.c_str(), FILE_ATTRIBUTE_NORMAL);
+        ++copied;
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return ok;
+}
+
+static bool PrepareMuiDonor(const std::wstring& src, const std::wstring& dst) {
+    if (!MakeDirs(dst)) return false;
+    int copied = 0, muiCount = 0;
+    std::set<std::wstring> normalizedMuiNames;
+    bool ok = PrepareMuiDonorWalk(src, dst, copied, muiCount, normalizedMuiNames);
+    LogInfo(L"MUI donor staging: %d file(s) copied, including %d MUI file(s), into %s",
+            copied, muiCount, dst.c_str());
+    if (muiCount == 0) {
+        LogError(L"No .mui or .mu_ files found in donor folder: %s", src.c_str());
+        return false;
+    }
+    return ok;
 }
 
 // ---------------------------------------------------------------------------
@@ -1349,7 +1429,7 @@ bool RunPipeline(bool postBuildOnly) {
     wprintf(L"+-----------------------------------------------------------------+\n");
     wprintf(L"\n");
     wprintf(L"This tool patches a Windows 2000 / XP / 2003 install medium with\n");
-    wprintf(L"PE resources taken from a second medium. You will need:\n");
+    wprintf(L"PE resources taken from an ISO or a MUI-only donor folder.\n");
     wprintf(L"\n");
     wprintf(L"  Base ISO      The medium you want to keep. Its PE binaries are\n");
     wprintf(L"                rewritten in place; its directory layout, boot\n");
@@ -1365,11 +1445,23 @@ bool RunPipeline(bool postBuildOnly) {
     wprintf(L"patched media tree.\n");
     wprintf(L"\n");
     wprintf(L"=== Step 1: Inputs ===\n");
-    p.iso1 = AskDir(L"Path to BASE ISO     (target media root)   : ", true);
-    p.iso2 = AskDir(L"Path to RESOURCE ISO (donor  media root)   : ", true);
+    p.iso1 = AskDir(L"Path to BASE ISO (target media root): ", true);
+    bool muiOnly = false;
+    if (postBuildOnly) {
+        p.iso2 = AskDir(L"Path to RESOURCE ISO (donor media root): ", true);
+    } else {
+        while (true) {
+            std::wstring type = Prompt(L"Donor type: [1] Original ISO, [2] MUI-only folder: ");
+            if (type == L"1") { muiOnly = false; break; }
+            if (type == L"2") { muiOnly = true; break; }
+            wprintf(L"  please enter 1 or 2.\n");
+        }
+        p.iso2 = AskDir(muiOnly ? L"Path to MUI-only donor folder: "
+                                : L"Path to RESOURCE ISO (donor media root): ", true);
+    }
 
     bool baseOptical   = IsOpticalMedia(p.iso1);
-    bool donorOptical  = IsOpticalMedia(p.iso2);
+    bool donorOptical  = !muiOnly && IsOpticalMedia(p.iso2);
     if (baseOptical || donorOptical) {
         wprintf(L"\n  Note: mounted optical (CD/DVD) media detected - Base %s, Resource %s.\n"
                 L"  Files copied from those discs carry the read-only attribute;\n"
@@ -1379,7 +1471,8 @@ bool RunPipeline(bool postBuildOnly) {
 
     Arch arch1, arch2;
     if (!DetectArch(p.iso1, arch1)) return false;
-    if (!DetectArch(p.iso2, arch2)) return false;
+    if (muiOnly) arch2 = arch1;
+    else if (!DetectArch(p.iso2, arch2)) return false;
     if (arch1 != arch2) {
         LogWarn(L"Architecture mismatch: Base=%s, Resource=%s -- continuing with Base arch.",
                 ArchDirName(arch1), ArchDirName(arch2));
@@ -1398,7 +1491,7 @@ bool RunPipeline(bool postBuildOnly) {
     std::wstring baseSpCab, donorSpCab;
     int baseSpNum = 0, donorSpNum = 0;
     bool baseHasSp  = HasServicePackCab(p.iso1, baseSpCab,  baseSpNum);
-    bool donorHasSp = HasServicePackCab(p.iso2, donorSpCab, donorSpNum);
+    bool donorHasSp = !muiOnly && HasServicePackCab(p.iso2, donorSpCab, donorSpNum);
     bool doSp = baseHasSp || donorHasSp;
 
     if (baseHasSp) LogInfo(L"Service pack on Base media:     SP%d", baseSpNum);
@@ -1508,13 +1601,58 @@ bool RunPipeline(bool postBuildOnly) {
     DWORD lang1 = 0, lang2 = 0;
     bool gotLang1 = DetectMediaLangId(p.iso1, lang1);
     bool gotLang2 = DetectMediaLangId(p.iso2, lang2);
+    if (muiOnly && !gotLang1) {
+        LogError(L"MUI-only mode requires a Base ISO language ID from HIVEDEF.INF.");
+        return false;
+    }
 
     wprintf(L"\n");
     if (gotLang1) wprintf(L"  Base ISO     : 0x%04X (%lu) - %s\n", lang1, lang1, LangIdName(lang1));
     else          wprintf(L"  Base ISO     : <unable to detect>\n");
-    if (gotLang2) wprintf(L"  Resource ISO : 0x%04X (%lu) - %s\n", lang2, lang2, LangIdName(lang2));
+    if (gotLang2) wprintf(muiOnly ? L"  MUI donor    : 0x%04X (%lu) - %s\n" : L"  Resource ISO : 0x%04X (%lu) - %s\n", lang2, lang2, LangIdName(lang2));
+    else if (muiOnly) wprintf(L"  MUI donor    : language is not declared by this folder\n");
     else          wprintf(L"  Resource ISO : <unable to detect>\n");
     wprintf(L"\n");
+
+    std::wstring infDonor;
+    bool haveInfDonor = false;
+    Arch infDonorArch = arch2;
+    DWORD fixupLang = gotLang2 ? lang2 : 0;
+    bool gotFixupLang = gotLang2;
+    if (muiOnly && !postBuildOnly) {
+        bool needInfDonor = (gotLang1 && !CjkLangTag(lang1).empty()) ||
+                            (gotLang2 && !CjkLangTag(lang2).empty());
+        if (!gotLang2 && !(gotLang1 && !CjkLangTag(lang1).empty())) {
+            while (true) {
+                std::wstring ans = Prompt(L"Is the MUI target language CJK (Chinese/Japanese/Korean)? [y/N]: ");
+                if (ans.empty() || ans == L"n" || ans == L"N") break;
+                if (ans == L"y" || ans == L"Y") { needInfDonor = true; break; }
+                wprintf(L"  please answer Y or N.\n");
+            }
+        }
+        wprintf(L"MUI-only mode can use a third, full donor ISO to supply INF entries\n");
+        wprintf(L"(needed for CJK installs).\n");
+        while (true) {
+            std::wstring ans = Prompt(needInfDonor ? L"Add donor ISO for INF entries? [Y/n]: "
+                                                   : L"Add donor ISO for INF entries? [y/N]: ");
+            bool yes = needInfDonor ? !(ans == L"n" || ans == L"N") : (ans == L"y" || ans == L"Y");
+            bool no = needInfDonor ? (ans == L"n" || ans == L"N") : (ans.empty() || ans == L"n" || ans == L"N");
+            if (!yes && !no) { wprintf(L"  please answer Y or N.\n"); continue; }
+            if (yes) {
+                infDonor = AskDir(L"Path to full donor ISO (INF source): ", true);
+                haveInfDonor = true;
+                if (!DetectArch(infDonor, infDonorArch)) return false;
+                if (!gotFixupLang) gotFixupLang = DetectMediaLangId(infDonor, fixupLang);
+            }
+            break;
+        }
+        if (needInfDonor && !haveInfDonor) {
+            LogError(L"A full donor ISO is required for CJK INF entries in MUI-only mode.");
+            return false;
+        }
+        if (!haveInfDonor)
+            LogWarn(L"No third donor ISO supplied; INF entries were skipped and may need special treatment.");
+    }
 
     // Post-build-only: the fixups are the whole job, and they only need the two
     // ISO roots (resolved above), the output tree, and the detected languages.
@@ -1560,12 +1698,12 @@ bool RunPipeline(bool postBuildOnly) {
     // with the donor's content (gracefully degraded if a language can't be read
     // from either medium).
     bool doRename = true;
-    if (!gotLang1 || !gotLang2) {
+    if (!gotLang1 || (!gotLang2 && !muiOnly)) {
         LogWarn(L"A language ID could not be detected for both ISOs; extracted");
         LogWarn(L"resources will not be renamed to the Base language.");
         doRename = false;
     }
-    if (doRename && lang1 == lang2) {
+    if (doRename && gotLang2 && lang1 == lang2) {
         LogInfo(L"Both ISOs have the same language; nothing to rename.");
         doRename = false;
     }
@@ -1612,12 +1750,22 @@ bool RunPipeline(bool postBuildOnly) {
                       doSp ? p.iso1ServicepackBins : L"",
                       doWow ? p.iso1WowBins : L"",
                       alphaCompOnly);
-    PopulateFromMedia(p.iso2, arch2,
-                      p.iso2CompBins, p.iso2UncompBins,
-                      doDriver ? p.iso2DriverBins : L"",
-                      doSp ? p.iso2ServicepackBins : L"",
-                      doWow ? p.iso2WowBins : L"",
-                      alphaCompOnly);
+    if (!muiOnly) {
+        PopulateFromMedia(p.iso2, arch2,
+                          p.iso2CompBins, p.iso2UncompBins,
+                          doDriver ? p.iso2DriverBins : L"",
+                          doSp ? p.iso2ServicepackBins : L"",
+                          doWow ? p.iso2WowBins : L"",
+                          alphaCompOnly);
+    } else {
+        wchar_t temp[MAX_PATH]; GetTempPathW(MAX_PATH, temp);
+        p.muiDonorTemp = PathJoin(temp, L"wininst_mui_" + std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(GetTickCount()));
+        RemoveTree(p.muiDonorTemp);
+        if (!PrepareMuiDonor(p.iso2, p.muiDonorTemp)) {
+            RemoveTree(p.muiDonorTemp);
+            return false;
+        }
+    }
 
     // Clear R/H/S attributes on uncomp_bins (files copied from CD/DVD inherit
     // read-only). BeginUpdateResource refuses read-only files.
@@ -1664,6 +1812,9 @@ bool RunPipeline(bool postBuildOnly) {
     wprintf(L"\n=== Step 5: Extract resources from Resource ISO ===\n");
     // comp_bins / wow_bins were already expanded to real PE extensions in
     // Step 4, so they can be fed directly to the extractor.
+    if (muiOnly) {
+        ExtractResourcesFromFolder(p.muiDonorTemp, p.resources, !gotLang2);
+    } else {
     ExtractResourcesFromFolder(p.iso2CompBins,        p.resources);
     if (!alphaCompOnly) {
         ExtractResourcesFromFolder(p.iso2UncompBins, p.resources);
@@ -1673,22 +1824,29 @@ bool RunPipeline(bool postBuildOnly) {
     } else {
         LogInfo(L"  ALPHA comp_bins-only mode: resource extraction limited to comp_bins.");
     }
+    }
 
     // Replace mode: rename _lang<src>.bin -> _lang<dst>.bin so they overwrite
     // the Base ISO's existing language slot rather than adding a new one.
     if (doRename) {
-        int n = RenameBinLangSuffix(p.resources, lang2, lang1);
-        LogInfo(L"  renamed %d .bin files (lang %lu -> %lu).", n, lang2, lang1);
+        int n = muiOnly && !gotLang2
+            ? RenameBinLangPlaceholder(p.resources, lang1)
+            : RenameBinLangSuffix(p.resources, lang2, lang1);
+        if (muiOnly && !gotLang2)
+            LogInfo(L"  renamed %d .bin files (lang XXXX -> %lu).", n, lang1);
+        else
+            LogInfo(L"  renamed %d .bin files (lang %lu -> %lu).", n, lang2, lang1);
     }
 
     // ---------------- Step 6 ----------------
     wprintf(L"\n=== Step 6: Replace resources on Base ISO binaries ===\n");
     ResourceExcludeFn exclude = safeMode ? IsSafeModeExcludedFile : nullptr;
+    int driverModifiedCount = 0, servicepackModifiedCount = 0;
     ReplaceResources(p.iso1CompBins,        p.resources, p.procComp,        false, exclude);
     if (!alphaCompOnly) {
         ReplaceResources(p.iso1UncompBins, p.resources, p.procUncomp, false, exclude);
-        if (doDriver) ReplaceResources(p.iso1DriverBins,      p.resources, p.procDriver,      false, nullptr);
-        if (doSp)     ReplaceResources(p.iso1ServicepackBins, p.resources, p.procServicepack, false, nullptr);
+        if (doDriver) ReplaceResources(p.iso1DriverBins,      p.resources, p.procDriver,      false, nullptr, &driverModifiedCount);
+        if (doSp)     ReplaceResources(p.iso1ServicepackBins, p.resources, p.procServicepack, false, nullptr, &servicepackModifiedCount);
         if (doWow)    ReplaceResources(p.iso1WowBins,         p.resources, p.procWow,         false, exclude);
     } else {
         LogInfo(L"  ALPHA comp_bins-only mode: resource replacement limited to comp_bins.");
@@ -1716,10 +1874,10 @@ bool RunPipeline(bool postBuildOnly) {
     // usable resource set.
     // ---------------------------------------------------------------------
     bool cjkBaseWesternDonor =
-        gotLang1 && gotLang2 && doRename &&
+        gotLang1 && gotFixupLang && doRename &&
         !CjkLangTag(lang1).empty() &&
-        CjkLangTag(lang2).empty() &&
-        lang2 != 1033;
+        CjkLangTag(fixupLang).empty() &&
+        fixupLang != 1033;
 
     if (cjkBaseWesternDonor) {
         wprintf(L"\n=== Step 6b: Second resource pass (CJK Base + Western donor) ===\n");
@@ -1733,8 +1891,11 @@ bool RunPipeline(bool postBuildOnly) {
             ReplaceResources(p.procComp, res1033, p.procComp, false, exclude);
             if (!alphaCompOnly) {
                 ReplaceResources(p.procUncomp, res1033, p.procUncomp, false, exclude);
-                if (doDriver) ReplaceResources(p.procDriver, res1033, p.procDriver, false, nullptr);
-                if (doSp)     ReplaceResources(p.procServicepack, res1033, p.procServicepack, false, nullptr);
+                int secondDriverUpdates = 0, secondServicepackUpdates = 0;
+                if (doDriver) ReplaceResources(p.procDriver, res1033, p.procDriver, false, nullptr, &secondDriverUpdates);
+                if (doSp)     ReplaceResources(p.procServicepack, res1033, p.procServicepack, false, nullptr, &secondServicepackUpdates);
+                driverModifiedCount += secondDriverUpdates;
+                servicepackModifiedCount += secondServicepackUpdates;
                 if (doWow)    ReplaceResources(p.procWow, res1033, p.procWow, false, exclude);
             }
         }
@@ -1789,7 +1950,7 @@ bool RunPipeline(bool postBuildOnly) {
 
     // 8c) driver merge + Driver.cab
     if (doDriver) {
-        LogInfo(L"  (c) merging driver_bins and rebuilding Driver.cab");
+        LogInfo(L"  (c) merging driver_bins (patched files: %d)", driverModifiedCount);
         if (!CopyTreeNoOverwrite(p.iso1DriverBins, p.procDriver)) buildOk = false;
 
         // Windows 2000: driver.cab ships its own copy of KERNEL32.DLL. Before
@@ -1820,8 +1981,9 @@ bool RunPipeline(bool postBuildOnly) {
             }
         }
 
-        {
+        if (driverModifiedCount > 0) {
             std::wstring drvOut = PathJoin(outArchDir, L"Driver.cab");
+            LogInfo(L"  (c) rebuilding Driver.cab with patched driver files");
             if (!BuildCab(p.procDriver, drvOut)) {
                 LogError(L"  (c) Driver.cab was NOT built: %s", drvOut.c_str());
                 buildOk = false;
@@ -1835,19 +1997,23 @@ bool RunPipeline(bool postBuildOnly) {
 
     // 8d) servicepack merge + SP*.CAB
     if (doSp) {
-        LogInfo(L"  (d) merging servicepack_bins and rebuilding SP*.CAB");
+        LogInfo(L"  (d) merging servicepack_bins (patched files: %d)", servicepackModifiedCount);
         if (!CopyTreeNoOverwrite(p.iso1ServicepackBins, p.procServicepack)) buildOk = false;
         // figure out the SP number to use as the filename
         std::wstring spCab; int n = 0;
-        if (HasServicePackCab(p.iso1, spCab, n) || HasServicePackCab(p.iso2, spCab, n)) {
+        if (servicepackModifiedCount > 0 &&
+            (HasServicePackCab(p.iso1, spCab, n) || (!muiOnly && HasServicePackCab(p.iso2, spCab, n)))) {
             std::wstring spOut = PathJoin(outArchDir,
                                           L"SP" + std::to_wstring(n) + L".CAB");
+            LogInfo(L"  (d) rebuilding %s with patched service-pack files", spOut.c_str());
             if (!BuildCab(p.procServicepack, spOut)) {
                 LogError(L"  (d) %s was NOT built.", spOut.c_str());
                 buildOk = false;
             }
-        } else {
+        } else if (servicepackModifiedCount > 0) {
             LogWarn(L"  Could not determine SP number; skipping CAB build.");
+        } else {
+            LogInfo(L"  (d) no service-pack files changed; keeping the Base CAB.");
         }
     } else if (alphaCompOnly) {
         LogInfo(L"  (d) skipped (ALPHA comp_bins-only mode) - original SP*.CAB kept.");
@@ -1866,6 +2032,7 @@ bool RunPipeline(bool postBuildOnly) {
     // ---------------- Step 10 ----------------
     wprintf(L"\n=== Step 10: Cleanup ===\n");
     RemoveTree(p.root);
+    if (!p.muiDonorTemp.empty()) RemoveTree(p.muiDonorTemp);
 
     // ---------------- Post-step-10 output fixups ----------------
     wprintf(L"\n=== Post-step-10: Output folder fixups ===\n");
@@ -1876,11 +2043,13 @@ bool RunPipeline(bool postBuildOnly) {
         LogInfo(L"  Clearing read-only attributes on output tree (source was optical media).");
         ClearReadOnlyTree(p.output);
     }
-PostStep10Fixups(p.output, p.iso1, p.iso2, arch1, arch2,
+    const std::wstring fixupDonor = muiOnly ? (haveInfDonor ? infDonor : L"") : p.iso2;
+    PostStep10Fixups(p.output, p.iso1, fixupDonor, arch1,
+                     muiOnly && haveInfDonor ? infDonorArch : arch2,
                      gotLang1 ? lang1 : 0,
-                     gotLang2 ? lang2 : 0,
-                     true);  // Attach mode retired: always Replace
- 	ApplyHelpHtmlOverwrites(p.output, p.iso2);
+                     gotFixupLang ? fixupLang : 0,
+                     true, !muiOnly || haveInfDonor);  // defer INF edits without the optional donor ISO
+    if (!muiOnly || haveInfDonor) ApplyHelpHtmlOverwrites(p.output, fixupDonor);
     if (alphaCompOnly) {
         if (!ExpandAlphaVgaFonts(p.output)) buildOk = false;
     }
@@ -2552,6 +2721,79 @@ int MergeInfTextFromString(const std::wstring& dstPath, const std::wstring& srcT
     if (!SaveInfText(dstPath, dstText, dstEnc)) return -1;
     LogInfo(L"  %s: merged %d section(s)", GetFileNameFromPath(dstPath).c_str(), n);
     return n;
+}
+
+// Remove from `dstPath` every line that also appears in `srcPath`.
+// Section headers, comments and blank lines in `srcPath` are ignored so the
+// destination INF keeps a valid structure. Comparison is trimmed and
+// case-insensitive. Used post-Cleanup for a CJK Base with a Western donor to
+// strip the CJK-only font/FontSubstitute/FontLink entries that the Base
+// hivesft.inf installed and that otherwise break fonts on the final system.
+static int RemoveInfLinesPresentIn(const std::wstring& dstPath,
+                                   const std::wstring& srcPath) {
+    std::wstring srcText;
+    if (!LoadAnyText(srcPath, srcText)) {
+        LogWarn(L"  cannot read %s", srcPath.c_str());
+        return -1;
+    }
+
+    std::set<std::wstring> keys;
+    {
+        size_t pos = 0;
+        while (pos < srcText.size()) {
+            size_t nl = srcText.find_first_of(L"\r\n", pos);
+            size_t end = (nl == std::wstring::npos) ? srcText.size() : nl;
+            std::wstring t = TrimWS(srcText.substr(pos, end - pos));
+            std::wstring sec;
+            if (!t.empty() && t[0] != L';' && !IsSectionHeader(t, sec))
+                keys.insert(ToLower(t));
+            if (nl == std::wstring::npos) break;
+            pos = nl;
+            while (pos < srcText.size() &&
+                   (srcText[pos] == L'\r' || srcText[pos] == L'\n')) pos++;
+        }
+    }
+    if (keys.empty()) return 0;
+
+    std::wstring dstText;
+    InfEnc enc = InfEnc::Utf8;
+    if (!LoadInfText(dstPath, dstText, &enc)) {
+        LogWarn(L"  cannot read %s", dstPath.c_str());
+        return -1;
+    }
+
+    std::wstring out;
+    out.reserve(dstText.size());
+    int removed = 0;
+    size_t pos = 0;
+    while (pos < dstText.size()) {
+        size_t nl = dstText.find_first_of(L"\r\n", pos);
+        size_t lineEnd = (nl == std::wstring::npos) ? dstText.size() : nl;
+        size_t termEnd = lineEnd;
+        if (nl != std::wstring::npos) {
+            termEnd = (dstText[nl] == L'\r' && nl + 1 < dstText.size() &&
+                       dstText[nl + 1] == L'\n') ? nl + 2 : nl + 1;
+        }
+
+        std::wstring lineNoTerm = dstText.substr(pos, lineEnd - pos);
+        std::wstring t = TrimWS(lineNoTerm);
+        std::wstring sec;
+        bool keep = IsSectionHeader(t, sec) || t.empty() || t[0] == L';' ||
+                    keys.find(ToLower(t)) == keys.end();
+        if (keep) {
+            out.append(dstText, pos, termEnd - pos);
+        } else {
+            removed++;
+        }
+        if (nl == std::wstring::npos) break;
+        pos = termEnd;
+    }
+
+    if (removed > 0 && !SaveInfText(dstPath, out, enc)) {
+        LogWarn(L"  cannot write %s", dstPath.c_str());
+        return -1;
+    }
+    return removed;
 }
 
 // ---------------------------------------------------------------------------
@@ -3291,7 +3533,8 @@ static bool PostStep10Fixups(const std::wstring& outRoot,
                              const std::wstring& iso1Root,
                              const std::wstring& iso2Root,
                              Arch arch, Arch donorArch,
-                             DWORD baseLang, DWORD newLang, bool replaceMode)
+                             DWORD baseLang, DWORD newLang, bool replaceMode,
+                             bool editInfEntries)
 {
     (void)baseLang;  // only used implicitly via Replace mode logic
     const wchar_t* archDir = ArchDirName(arch);
@@ -3345,7 +3588,7 @@ static bool PostStep10Fixups(const std::wstring& outRoot,
 
     // Decide what hex value to write. If Replace mode + we have a donor lang,
     // that's the new locale; otherwise no edit is meaningful.
-    bool doInfEdits = replaceMode && newLang != 0;
+    bool doInfEdits = replaceMode && newLang != 0 && editInfEntries;
     wchar_t newHex8[16] = {0};
     wchar_t newHex4[16] = {0};
     if (doInfEdits) {
@@ -3734,7 +3977,7 @@ static bool PostStep10Fixups(const std::wstring& outRoot,
     // from the output [nls] section have [SourceDisksFiles] entries. Runs for
     // every language and architecture, even when no donor language was
     // detected, so setup can always resolve those files.
-    {
+    if (editInfEntries) {
         std::wstring sifPath = FindOutputFile(outRoot, archDir, L"txtsetup.sif");
         if (sifPath.empty()) sifPath = FindOutputFile(outRoot, archDir, L"TXTSETUP.SIF");
         if (sifPath.empty()) {
@@ -3750,6 +3993,40 @@ static bool PostStep10Fixups(const std::wstring& outRoot,
     if (!WriteGeneratedWinntSif(outRoot, archDir)) {
         LogWarn(L"  (XVI) WINNT.SIF generation failed - GUI-mode setup may show "
                 L"driver-signing warnings.");
+    }
+
+    // (XVII) Post-Cleanup: CJK Base + Western donor. The Base hivesft.inf
+    // carries CJK-only font entries (FontSubstitutes, FontLink, GRE_Initialize,
+    // FontMapper). When the final language is Western those entries make the
+    // installed system use the CJK fonts and break font rendering. Remove every
+    // line that also appears in the Base language's hivesft_<NNNN>.txt fixup
+    // file. Section headers and comments are never removed.
+    if (editInfEntries && baseLang != 0 && newLang != 0 &&
+        !CjkLangTag(baseLang).empty() && CjkLangTag(newLang).empty()) {
+        std::wstring tag = CjkLangTag(baseLang);
+        std::wstring srcFile = PathJoin(GetExeDir(), L"hivesft_" + tag + L".txt");
+        std::wstring dstFile = FindOutputFile(outRoot, archDir, L"hivesft.inf");
+        if (dstFile.empty()) dstFile = FindOutputFile(outRoot, archDir, L"HIVESFT.INF");
+
+        if (!FileExists(srcFile)) {
+            LogWarn(L"  (XVII) %s not found next to the executable - "
+                    L"CJK font entries in hivesft.inf were not removed.",
+                    GetFileNameFromPath(srcFile).c_str());
+        } else if (dstFile.empty()) {
+            LogWarn(L"  (XVII) hivesft.inf not found under %s - CJK font entries "
+                    L"were not removed.", outRoot.c_str());
+        } else {
+            int removed = RemoveInfLinesPresentIn(dstFile, srcFile);
+            if (removed < 0) {
+                LogWarn(L"  (XVII) failed to clean CJK font entries from %s",
+                        GetFileNameFromPath(dstFile).c_str());
+            } else {
+                LogInfo(L"  (XVII) %s: removed %d CJK font line(s) for the "
+                        L"Western donor (%s Base).",
+                        GetFileNameFromPath(dstFile).c_str(), removed,
+                        LangIdName(baseLang));
+            }
+        }
     }
 
     return true;
