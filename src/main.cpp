@@ -49,9 +49,10 @@ int wmain(int argc, wchar_t* argv[]) {
               L"\n"
               L"You will be prompted for:\n"
               L"  1. Base ISO root        (target media to be patched)\n"
-              L"  2. Resource ISO root    (donor media supplying resources)\n"
-              L"  3. Output dir           (will hold the patched media tree)\n"
-              L"  4. Mode (Safe/Full)\n"
+              L"  2. Donor type and source (full ISO or MUI-only folder)\n"
+              L"  3. Optional donor ISO    (INF entries in MUI-only mode)\n"
+              L"  4. Output dir           (will hold the patched media tree)\n"
+              L"  5. Mode (Safe/Full)\n"
               L"\n"
               L"  With -p, the Mode prompt is not shown.\n");
             return 0;

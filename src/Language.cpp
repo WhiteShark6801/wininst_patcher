@@ -216,6 +216,27 @@ int RenameBinLangSuffix(const std::wstring& folder, DWORD from, DWORD to) {
     return renamed;
 }
 
+int RenameBinLangPlaceholder(const std::wstring& folder, DWORD to) {
+    if (!DirExists(folder)) return 0;
+    const std::wstring fromSuf = L"_langXXXX.bin";
+    wchar_t toBuf[32]; swprintf_s(toBuf, L"_lang%lu.bin", to);
+    int renamed = 0;
+    WIN32_FIND_DATAW fd = {};
+    HANDLE h = FindFirstFileW(PathJoin(folder, L"*.bin").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    do {
+        std::wstring name = fd.cFileName;
+        if (!EndsWithI(name, fromSuf)) continue;
+        std::wstring newName = name.substr(0, name.size() - fromSuf.size()) + toBuf;
+        std::wstring oldPath = PathJoin(folder, name), newPath = PathJoin(folder, newName);
+        if (FileExists(newPath)) DeleteFileW(newPath.c_str());
+        if (MoveFileW(oldPath.c_str(), newPath.c_str())) ++renamed;
+        else LogWarn(L"rename failed (%lu): %s -> %s", GetLastError(), name.c_str(), newName.c_str());
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return renamed;
+}
+
 int CopyBinLangSuffix(const std::wstring& srcFolder, const std::wstring& dstFolder,
                       DWORD from, DWORD to) {
     if (from == to) return 0;

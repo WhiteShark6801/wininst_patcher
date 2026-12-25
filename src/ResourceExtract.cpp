@@ -9,6 +9,7 @@ struct ExtractCtx {
     HMODULE       mod;
     std::wstring  outFolder;
     std::wstring  baseName;   // e.g. "msgina.dll"
+    bool          forceLangPlaceholder = false;
 };
 
 // Resource types we always exclude (matches the spec).
@@ -69,9 +70,10 @@ BOOL CALLBACK EnumLangProc(HMODULE /*hMod*/, LPCWSTR type, LPCWSTR name,
     LPVOID data = LockResource(hG);
     if (!data) return TRUE;
 
+    std::wstring langLabel = ctx->forceLangPlaceholder ? L"XXXX" : std::to_wstring(lang);
     std::wstring fn = ctx->baseName + L"_type" + SanitiseForFilename(FormatId(type))
                                     + L"_id"   + SanitiseForFilename(FormatId(name))
-                                    + L"_lang" + std::to_wstring(lang) + L".bin";
+                                    + L"_lang" + langLabel + L".bin";
     std::wstring full = PathJoin(ctx->outFolder, fn);
 
     HANDLE h = CreateFileW(full.c_str(), GENERIC_WRITE, 0, nullptr,
@@ -131,7 +133,9 @@ bool ExtractResources(const std::wstring& peFile, const std::wstring& outFolder)
 }
 
 bool ExtractResourcesFromFolder(const std::wstring& inputFolder,
-                                const std::wstring& outFolder) {
+                                const std::wstring& outFolder,
+                                bool forceLangZero,
+                                bool skipSysFiles) {
     if (!DirExists(inputFolder)) {
         LogError(L"Input folder does not exist: %s", inputFolder.c_str());
         return false;
@@ -140,12 +144,27 @@ bool ExtractResourcesFromFolder(const std::wstring& inputFolder,
     for (const auto& f : files) {
         // Only PE-extension files. Same set as ReplaceFinal.is_pe_file
         std::wstring lower = ToLower(GetFileNameFromPath(f));
+        if (skipSysFiles && EndsWithI(lower, L".sys")) continue;
         bool ok =
             EndsWithI(lower, L".exe") || EndsWithI(lower, L".dll") ||
             EndsWithI(lower, L".sys") || EndsWithI(lower, L".ocx") ||
             EndsWithI(lower, L".cpl") || EndsWithI(lower, L".mui");
         if (!ok) continue;
-        ExtractResources(f, outFolder);
+        if (!forceLangZero) {
+            ExtractResources(f, outFolder);
+        } else {
+            // Keep the unknown MUI donor language under the requested XXXX
+            // placeholder until the pipeline renames it to the Base language.
+            HMODULE mod = LoadLibraryExW(f.c_str(), nullptr,
+                LOAD_LIBRARY_AS_DATAFILE | LOAD_LIBRARY_AS_IMAGE_RESOURCE);
+            if (!mod) mod = LoadLibraryExW(f.c_str(), nullptr, LOAD_LIBRARY_AS_DATAFILE);
+            if (!mod) { LogWarn(L"  could not load (%lu): %s", GetLastError(), f.c_str()); continue; }
+            MakeDirs(outFolder);
+            ExtractCtx ctx; ctx.mod = mod; ctx.outFolder = outFolder;
+            ctx.baseName = GetFileNameFromPath(f); ctx.forceLangPlaceholder = true;
+            EnumResourceTypesW(mod, EnumTypeProc, (LONG_PTR)&ctx);
+            FreeLibrary(mod);
+        }
     }
     return true;
 }
